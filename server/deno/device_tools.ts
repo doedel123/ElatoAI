@@ -70,6 +70,17 @@ export const XIAOZHI_DEVICE_TOOLS: DeviceToolSpec[] = [
             description: "Theme name, e.g. 'light' or 'dark'.",
         }],
     },
+    {
+        name: "switch_camera",
+        mcpName: "self.camera.switch",
+        description:
+            "Select which camera take_photo uses on devices that have two cameras. 'front' is a USB webcam facing the user (only while it is plugged in); 'back' is the built-in camera facing away from the user. Call this before take_photo when the user wants you to look at them, or at something on the other side of the device. The selection stays until it is changed again. Devices with a single camera return an error; just use take_photo there.",
+        params: [{
+            name: "camera",
+            type: "string",
+            description: "'front' or 'back'.",
+        }],
+    },
 ];
 
 // Quick lookup from model-facing name -> device MCP method.
