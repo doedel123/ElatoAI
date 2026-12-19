@@ -1,7 +1,7 @@
 /// <reference path="./types.d.ts" />
 import { ok, strictEqual } from 'node:assert';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { createConciergePrompt } from './concierge.ts';
+import { CONCIERGE_VOICE, createConciergePrompt } from './concierge.ts';
 
 // No live backend is used by these prompt/persistence-contract tests.
 Deno.env.set('SUPABASE_URL', 'http://127.0.0.1:54321');
@@ -32,8 +32,11 @@ function payload(story = false): IPayload {
     };
 }
 
-Deno.test('concierge addresses Amelie as account owner and default speaker', () => {
+Deno.test('concierge uses Santa persona and addresses Amelie as account owner and default speaker', () => {
     const prompt = createConciergePrompt(payload());
+    ok(prompt.includes('Santa Claus'));
+    strictEqual(prompt.includes('Reachy'), false);
+    strictEqual(CONCIERGE_VOICE, 'de-de-storyteller-8');
     ok(prompt.includes("The user's name is Amelie"));
     ok(prompt.includes('default speaker'));
     const legacy = payload();

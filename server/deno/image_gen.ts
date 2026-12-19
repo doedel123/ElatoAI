@@ -324,8 +324,8 @@ export async function stylizeImage(
 
 const greetingImageCache = new Map<string, Promise<GeneratedImage>>();
 
-const CONCIERGE_VISUAL = "a small cute friendly white robot with a round head, " +
-    "two big round black eyes and two thin antennas on top";
+const CONCIERGE_VISUAL = "a warm, jolly Santa Claus with a fluffy white beard, " +
+    "rosy cheeks, twinkling kind eyes, a classic red coat with white fur trim and a red Santa hat with a white pom-pom";
 
 async function loadPortrait(key: string | undefined): Promise<Uint8Array | null> {
     if (!key || !/^[a-zA-Z0-9_-]+$/.test(key)) return null;
