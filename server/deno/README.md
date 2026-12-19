@@ -5,20 +5,23 @@ For more details, visit the [Elato Deno Server Docs](https://www.elatoai.com/doc
 
 ## Gemini Live
 
-Concierge und direkte Gemini-Personalities verwenden standardmäßig `gemini-3.8-live`.
-`GEMINI_LIVE_MODEL` kann das Modell serverseitig überschreiben; beim Deployment einen
-bereits gesetzten alten Wert ebenfalls auf `gemini-3.8-live` ändern oder entfernen.
-Beim Personality-Wechsel bleibt das ausgewählte Modell erhalten.
+Concierge und direkte Gemini-Personalities verwenden standardmäßig `gemini-4-live`
+(explizit über `apiVersion: 'v1beta'`). `GEMINI_LIVE_MODEL` kann das Modell serverseitig
+überschreiben (z. B. auch auf `gemini-live-1`); beim Deployment einen bereits gesetzten
+alten Wert (wie `gemini-3.8-live`) ebenfalls ändern oder entfernen. Beim Personality-Wechsel
+bleibt das ausgewählte Modell erhalten.
 
 Die Tool-Deklarationen setzen ausdrücklich `behavior: BLOCKING`, damit Gesichtserkennung,
 Memories und Personality-Wechsel abgeschlossen sind, bevor das Modell weiterantwortet.
-Sprachausgabe und beide Transkriptionen bleiben aktiviert. Die bevorzugte Sprache steht
-im Systemprompt; `speechConfig.languageCode` wird nicht gesendet, da native Audiomodelle
-diesen Parameter nicht unterstützen. Es werden auch keine Thinking-, Affective-Dialog-
-oder Proactivity-Einstellungen gesendet. Die Variante `gemini-3.8-live-extended-thinking`
-benötigt eine andere Tool- und Turn-Verarbeitung und wird hier nicht unterstützt.
+Dafür bleibt `gemini-4-live` im schnellen Standardmodus (ohne `thinkingConfig` bzw.
+`MINIMAL`), da tiefere Thinking-Stufen (`LOW`/`MEDIUM`/`HIGH`) ausschließlich
+`NON_BLOCKING`-Tools unterstützen. Sprachausgabe und beide Transkriptionen bleiben
+aktiviert. Alle 30 klassischen Prebuilt-Stimmen (`Aoede`, `Zephyr`, `Orus`, `Sadachbia`
+usw.) funktionieren unverändert weiter; zusätzlich bietet `gemini-4-live` die erweiterte
+Stimmenbibliothek mit über 2.000 Preset-Stimmen (inkl. deutscher Stimmen über
+`GET /v1beta/voices?type=prebuilt`).
 
-Referenzen: [Gemini 3.8 Live und Migration](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live),
+Referenzen: [Gemini 4 Live und Migration](https://ai.google.dev/gemini-api/docs/models/gemini-4-live),
 [Live-Audio und Sprache](https://ai.google.dev/gemini-api/docs/live-api/capabilities#change-voice-and-language).
 
 Die Integrationstests prüfen die tatsächlich vom Google-SDK serialisierten Setup- und

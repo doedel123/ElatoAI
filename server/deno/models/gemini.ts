@@ -100,11 +100,14 @@ export const connectToGemini = async ({
 
     console.log(`Connecting with Gemini key "${geminiApiKey?.slice(0, 3)}..."`);
 
-    // Initialize Google GenAI
-    const ai = new GoogleGenAI({ apiKey: geminiApiKey });
+    // Initialize Google GenAI (explicit v1beta for Live API compatibility across SDK upgrades)
+    const ai = new GoogleGenAI({
+        apiKey: geminiApiKey,
+        httpOptions: { apiVersion: 'v1beta' },
+    });
     // Use the same stable Live model for concierge and direct personalities.
     // A connection retains its selected model across personality switches.
-    const model = Deno.env.get('GEMINI_LIVE_MODEL')?.trim() || 'gemini-3.8-live';
+    const model = Deno.env.get('GEMINI_LIVE_MODEL')?.trim() || 'gemini-4-live';
     console.log(`Gemini Live model: ${model}${conciergeMode ? ' (concierge)' : ''}`);
     // Multimodal function-response parts (camera photo inside the tool
     // response) are verified on gemini-3.x live models only.

@@ -87,10 +87,10 @@ async function captureLiveMessages(conciergeMode: boolean, model?: string) {
     }
 }
 
-Deno.test('Gemini 3.8 is the default for concierge and direct personalities', async () => {
+Deno.test('Gemini 4 Live is the default for concierge and direct personalities', async () => {
     for (const concierge of [false, true]) {
         const { setup } = await captureLiveMessages(concierge);
-        strictEqual(setup.model, 'models/gemini-3.8-live');
+        strictEqual(setup.model, 'models/gemini-4-live');
         strictEqual(setup.tools.some((tool: any) => 'googleSearch' in tool), concierge);
         // The concierge has its own voice; direct sessions use the personality's voice.
         strictEqual(
@@ -123,10 +123,10 @@ Deno.test('Gemini Live setup preserves audio and makes identity and other tools 
 });
 
 Deno.test('Gemini Live honors explicit model overrides and ignores blank values', async () => {
-    const overridden = await captureLiveMessages(true, ' gemini-3.1-flash-live-preview ');
-    strictEqual(overridden.setup.model, 'models/gemini-3.1-flash-live-preview');
+    const overridden = await captureLiveMessages(true, ' gemini-live-1 ');
+    strictEqual(overridden.setup.model, 'models/gemini-live-1');
     const blank = await captureLiveMessages(false, '  ');
-    strictEqual(blank.setup.model, 'models/gemini-3.8-live');
+    strictEqual(blank.setup.model, 'models/gemini-4-live');
 });
 
 Deno.test('Gemini Live greeting completes the user turn to request a spoken response', async () => {
