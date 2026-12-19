@@ -28,6 +28,7 @@ export interface OpusAudioOptions {
     sampleRate?: number;
     frameDurationMs?: number;
     bitrate?: number;
+    application?: "voip" | "audio";
 }
 
 export function createOpusEncoder(opts: OpusAudioOptions = {}) {
@@ -36,7 +37,7 @@ export function createOpusEncoder(opts: OpusAudioOptions = {}) {
     const enc = new Encoder({
         channels: CHANNELS,
         sample_rate: sampleRate,
-        application: "voip",
+        application: opts.application ?? "voip",
     });
 
     enc.expert_frame_duration = frameDurationMs;
@@ -94,6 +95,57 @@ export function createOpusPacketizer(
         } catch (err) {
             console.error("Opus encode failed:", err);
         }
+    };
+
+    const reset = () => {
+        pending = Buffer.alloc(0);
+    };
+
+    const close = () => {
+        closed = true;
+        pending = Buffer.alloc(0);
+    };
+
+    const bufferedBytes = () => pending.length;
+
+    return { push, flush, reset, close, bufferedBytes };
+}
+
+/**
+ * Slices raw 16-bit LE mono PCM into fixed-duration frames without Opus
+ * compression. Used for lossless 24 kHz downlink streaming to Android clients.
+ */
+export function createPcmPacketizer(
+    sendPacket: (packet: Uint8Array) => void,
+    opts: { sampleRate?: number; frameDurationMs?: number; channels?: number } = {},
+) {
+    const sampleRate = opts.sampleRate ?? SAMPLE_RATE;
+    const frameDurationMs = opts.frameDurationMs ?? 60;
+    const channels = opts.channels ?? CHANNELS;
+    const frameSize = (sampleRate * frameDurationMs / 1000) * channels * BYTES_PER_SAMPLE;
+    let pending = Buffer.alloc(0);
+    let closed = false;
+
+    const push = (pcm: Uint8Array) => {
+        if (closed || !pcm || pcm.length === 0) return;
+        pending = Buffer.concat([pending, Buffer.from(pcm)]);
+        while (pending.length >= frameSize) {
+            const frame = new Uint8Array(pending.subarray(0, frameSize));
+            pending = pending.subarray(frameSize);
+            sendPacket(frame);
+        }
+    };
+
+    const flush = (padFinalFrame = false) => {
+        if (closed || pending.length === 0) return;
+        if (!padFinalFrame) {
+            pending = Buffer.alloc(0);
+            return;
+        }
+        const padded = new Uint8Array(frameSize);
+        padded.set(pending.subarray(0, Math.min(pending.length, frameSize)));
+        pending = Buffer.alloc(0);
+        sendPacket(padded);
     };
 
     const reset = () => {

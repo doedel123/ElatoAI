@@ -1,9 +1,10 @@
 {
   "version": "5",
   "specifiers": {
+    "jsr:@std/assert@*": "1.0.14",
     "jsr:@std/assert@1": "1.0.14",
     "jsr:@std/internal@^1.0.10": "1.0.10",
-    "jsr:@supabase/supabase-js@2": "2.48.1",
+    "jsr:@supabase/supabase-js@2": "2.57.4",
     "jsr:@supabase/supabase-js@^2.48.1": "2.57.4",
     "npm:@aws-sdk/client-rekognition@3.1136.0": "3.1136.0",
     "npm:@elevenlabs/client@*": "0.6.2",

@@ -11,14 +11,16 @@ const DEFAULT_UPLINK_SAMPLE_RATE = 24000;
 const SERVER_DOWNLINK_SAMPLE_RATE = 24000;
 const SERVER_FRAME_DURATION_MS = 60;
 // Downlink pacing (PROTOCOL.md §7). Send a short burst, then release frames at
-// wall-clock rate so the device's audio buffer neither overflows nor starves.
-const PREBUFFER_FRAMES = 5; // 5 * 60ms = 300ms headroom
-const DRAIN_DELAY_MS = 420; // wait after the queue drains before tts:stop
-// Quiet window after tts:stop / abort before a held-back image is sent. The
-// device switches speaking -> listening right then (starts its audio
-// pipeline, allocates buffers); a large image frame in that window has been
-// seen to freeze the firmware (no uplink, no pong -> Deno ping timeout).
-const IMAGE_DELAY_MS = Number(Deno.env.get("XIAOZHI_IMAGE_DELAY_MS") ?? "1000");
+// wall-clock rate so the client's audio buffer neither overflows nor starves.
+// Tuned for Android clients (larger jitter headroom than ESP32).
+const PREBUFFER_FRAMES = Number(Deno.env.get("XIAOZHI_PREBUFFER_FRAMES") ?? "7"); // 7 * 60ms = 420ms headroom
+const DRAIN_DELAY_MS = Number(Deno.env.get("XIAOZHI_DRAIN_DELAY_MS") ?? "480"); // wait after queue drains before tts:stop
+// Optional quiet window after tts:stop / abort before sending an image.
+// Defaults to 0ms for Android clients (ESP32 LVGL freeze workaround no longer needed).
+const IMAGE_DELAY_MS = Number(Deno.env.get("XIAOZHI_IMAGE_DELAY_MS") ?? "0");
+const DEFER_IMAGES_WHILE_SPEAKING = Deno.env.get("XIAOZHI_DEFER_IMAGES") === "true" || IMAGE_DELAY_MS > 0;
+
+export type XiaozhiAudioFormat = "pcm" | "opus";
 
 type MessageHandler = (data: Buffer, isBinary: boolean) => void;
 type ErrorHandler = (error: unknown) => void;
@@ -178,10 +180,8 @@ class FramePacer {
  * and it accepts Opus packets + `{ type: "server" }` messages via send().
  */
 export class XiaozhiWebSocketAdapter implements ClientWebSocket {
-    private readonly decoder = createOpusDecoder({
-        sampleRate: DEVICE_SAMPLE_RATE,
-        channels: 1,
-    });
+    private decoder: ReturnType<typeof createOpusDecoder> | null = null;
+    private _audioFormat: XiaozhiAudioFormat;
     private messageHandlers: MessageHandler[] = [];
     private errorHandlers: ErrorHandler[] = [];
     private closeHandlers: CloseHandler[] = [];
@@ -223,11 +223,13 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
             uplinkSampleRate?: number;
             visionUrl?: string;
             visionToken?: string;
+            audioFormat?: XiaozhiAudioFormat;
         } = {},
     ) {
         this.uplinkSampleRate = opts.uplinkSampleRate ?? DEFAULT_UPLINK_SAMPLE_RATE;
         this.visionUrl = opts.visionUrl;
         this.visionToken = opts.visionToken;
+        this._audioFormat = opts.audioFormat ?? "opus";
         this.socket.binaryType = "arraybuffer";
 
         this.pacer = new FramePacer(
@@ -269,26 +271,44 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
         };
     }
 
+    /** Active audio wire format negotiated via header or `hello.audio_params.format`. */
+    get audioFormat(): XiaozhiAudioFormat {
+        return this._audioFormat;
+    }
+
+    private getOpusDecoder() {
+        if (!this.decoder) {
+            this.decoder = createOpusDecoder({
+                sampleRate: DEVICE_SAMPLE_RATE,
+                channels: 1,
+            });
+        }
+        return this.decoder;
+    }
+
     // ---- Device -> provider ------------------------------------------------
 
     private handleDeviceAudio(buf: ArrayBuffer) {
-        const opusFrame = new Uint8Array(buf);
-        if (opusFrame.length === 0) return;
+        const payload = new Uint8Array(buf);
+        if (payload.length === 0) return;
 
         // Drop audio outside listen windows (wake word data, stray frames).
-        // Undecoded on purpose: wake packets come from a separate on-device
-        // encoder and would only pollute the main stream's decoder state.
         if (!this.listening) {
             this.gatedFrames++;
             return;
         }
 
         let pcm16k: Uint8Array;
-        try {
-            pcm16k = this.decoder.decode(opusFrame);
-        } catch (err) {
-            console.error("XIAOZHI opus decode failed:", err);
-            return;
+        if (this._audioFormat === "pcm") {
+            // Lossless raw 16 kHz PCM16LE mono directly from Android AudioRecord.
+            pcm16k = payload;
+        } else {
+            try {
+                pcm16k = this.getOpusDecoder().decode(payload);
+            } catch (err) {
+                console.error("XIAOZHI opus decode failed:", err);
+                return;
+            }
         }
 
         // Resample to whatever the active provider expects (no-op if equal).
@@ -360,8 +380,15 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
 
         // Enable MCP only if the device advertised it (needed for the camera).
         this.mcpEnabled = (message.features as { mcp?: boolean } | undefined)?.mcp === true;
+        const requestedFormat = (message.audio_params as { format?: string } | undefined)?.format
+            ?.toLowerCase();
+        if (requestedFormat === "pcm") {
+            this._audioFormat = "pcm";
+        } else if (requestedFormat === "opus") {
+            this._audioFormat = "opus";
+        }
         console.log(
-            `XIAOZHI hello: features=${JSON.stringify(message.features ?? null)} -> mcpEnabled=${this.mcpEnabled}`,
+            `XIAOZHI hello: features=${JSON.stringify(message.features ?? null)} format=${this._audioFormat} -> mcpEnabled=${this.mcpEnabled}`,
         );
 
         this.rawSend(JSON.stringify({
@@ -370,7 +397,7 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
             session_id: this.sessionId,
             ...(this.mcpEnabled ? { features: { mcp: true } } : {}),
             audio_params: {
-                format: "opus",
+                format: this._audioFormat,
                 sample_rate: SERVER_DOWNLINK_SAMPLE_RATE,
                 channels: 1,
                 frame_duration: SERVER_FRAME_DURATION_MS,
@@ -592,7 +619,7 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
                 data: jpegBase64,
             },
         });
-        if (this.pacer.isSpeaking || Date.now() < this.imageQuietUntil) {
+        if (DEFER_IMAGES_WHILE_SPEAKING && (this.pacer.isSpeaking || Date.now() < this.imageQuietUntil)) {
             if (this.pendingImage) console.log("XIAOZHI image: replacing pending image");
             this.pendingImage = message;
             console.log(

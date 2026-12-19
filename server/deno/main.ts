@@ -3,8 +3,8 @@
 import { Buffer } from 'node:buffer';
 import * as jose from 'https://deno.land/x/jose@v5.9.6/index.ts';
 import { createClient } from 'jsr:@supabase/supabase-js@2';
-import { authenticateUser, createOpusPacketizer } from './utils.ts';
-import { XiaozhiWebSocketAdapter } from './xiaozhi.ts';
+import { authenticateUser, createOpusEncoder, createPcmPacketizer } from './utils.ts';
+import { type XiaozhiAudioFormat, XiaozhiWebSocketAdapter } from './xiaozhi.ts';
 import { describeImage } from './vision.ts';
 import {
     type GeneratedImage,
@@ -706,8 +706,14 @@ async function handleXiaozhiWebSocket(req: Request) {
     }
 
     const visionUrl = getXiaozhiVisionUrl(req);
+    const requestedFormatParam = (
+        req.headers.get('audio-format') ??
+        new URL(req.url).searchParams.get('audio_format') ??
+        ''
+    ).trim().toLowerCase();
+    const initialAudioFormat: XiaozhiAudioFormat = requestedFormatParam === 'pcm' ? 'pcm' : 'opus';
     console.log(
-        `XIAOZHI WS connect: mac=${deviceMac} provider=${provider} uplink=${uplinkSampleRate ?? 24000}Hz visionUrl=${visionUrl}`,
+        `XIAOZHI WS connect: mac=${deviceMac} provider=${provider} format=${initialAudioFormat} uplink=${uplinkSampleRate ?? 24000}Hz visionUrl=${visionUrl}`,
     );
 
     const { socket, response } = Deno.upgradeWebSocket(req);
@@ -715,6 +721,7 @@ async function handleXiaozhiWebSocket(req: Request) {
         uplinkSampleRate: uplinkSampleRate ?? 24000,
         visionUrl,
         visionToken: XIAOZHI_VISION_TOKEN,
+        audioFormat: initialAudioFormat,
     });
 
     let lastCapturedPhoto: Uint8Array | null = null;
@@ -787,13 +794,32 @@ async function handleXiaozhiWebSocket(req: Request) {
                     })
                     .catch((e) => console.error('XIAOZHI image gen failed:', e?.message ?? e));
             },
-            // XIAOZHI decoder expects 60ms frames; downlink stays at 24kHz
-            // (both OpenAI and Gemini output 24kHz audio).
-            opusFactory: (sendPacket) =>
-                createOpusPacketizer(sendPacket, {
-                    sampleRate: 24000,
-                    frameDurationMs: 60,
-                }),
+            // Downlink 24 kHz / 60 ms packetizer: streams lossless raw PCM16 when the
+            // client negotiated `format: "pcm"` (Android app), or high-quality 64 kbps
+            // Opus (`application: "audio"`) for Opus clients such as the web simulator.
+            opusFactory: (sendPacket) => {
+                const opusBitrate = Number(Deno.env.get('XIAOZHI_OPUS_BITRATE') ?? '64000');
+                let opusEnc: ReturnType<typeof createOpusEncoder> | null = null;
+                return createPcmPacketizer((pcmFrame) => {
+                    if (ws.audioFormat === 'pcm') {
+                        sendPacket(pcmFrame);
+                        return;
+                    }
+                    if (!opusEnc) {
+                        opusEnc = createOpusEncoder({
+                            sampleRate: 24000,
+                            frameDurationMs: 60,
+                            bitrate: opusBitrate,
+                            application: 'audio',
+                        });
+                    }
+                    try {
+                        sendPacket(opusEnc.encode(pcmFrame));
+                    } catch (err) {
+                        console.error('XIAOZHI Opus encode failed:', err);
+                    }
+                }, { sampleRate: 24000, frameDurationMs: 60 });
+            },
         }).catch((error: any) => {
             console.error(
                 'XIAOZHI connection setup failed:',
