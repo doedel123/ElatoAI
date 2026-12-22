@@ -107,6 +107,10 @@ declare global {
         first_message_prompt: string;
         status?: 'private' | 'tocheck' | 'public';
         image_url?: string | null;
+        app_icon_url?: string | null;
+        avatar_bundle_url?: string | null;
+        avatar_version?: number;
+        launcher_visible?: boolean;
     }
 
     interface ILanguage {

@@ -25,7 +25,11 @@ import { createFaceSession } from './face_backend.ts';
 import { FACE_INSTRUCTIONS, recognitionFirstMessage } from './faces.ts';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { isDev } from './utils.ts';
-import { createConciergePrompt } from './concierge.ts';
+import {
+    createConciergePrompt,
+    listLauncherPersonalities,
+    resolvePersonality,
+} from './concierge.ts';
 import { loadMemoryContext } from './memory.ts';
 import { connectToOpenAI } from './models/openai.ts';
 import { connectToGemini } from './models/gemini.ts';
@@ -510,14 +514,18 @@ async function handleConnection(
             greetingTimeInstruction();
         provider = resolveProvider(user, true);
     } else {
-        const chatHistory = await getChatHistory(
-            supabase,
-            user.user_id,
-            user.personality?.key ?? null,
-            false,
-        );
+        const [chatHistory, memoryContext] = await Promise.all([
+            getChatHistory(
+                supabase,
+                user.user_id,
+                user.personality?.key ?? null,
+                false,
+            ),
+            loadMemoryContext(user.user_id),
+        ]);
         firstMessage = createFirstMessage(payload);
-        systemPrompt = createSystemPrompt(chatHistory, payload);
+        systemPrompt = createSystemPrompt(chatHistory, payload) +
+            (memoryContext ? `\n\n${memoryContext}` : '');
 
         provider = resolveProvider(user, false);
         if (!user.personality?.provider) {
@@ -692,11 +700,60 @@ async function handleXiaozhiWebSocket(req: Request) {
     }
 
     const authedUser = user;
+    const reqUrl = new URL(req.url);
+
+    // Ensure user.language is hydrated when queried via devices/users without join.
+    if (!authedUser.language && authedUser.language_code) {
+        const { data: langRow } = await supabase
+            .from('languages')
+            .select('language_id, code, name, flag')
+            .eq('code', authedUser.language_code)
+            .maybeSingle();
+        if (langRow) {
+            authedUser.language = langRow as ILanguage;
+        }
+    }
+
+    // Optional direct personality launch from the Android Launcher home screen:
+    // passing `Personality-Key` header (or `?personality_key=`) starts directly
+    // into that character instead of the concierge router.
+    const requestedPersonalityKey = (
+        req.headers.get('personality-key') ??
+        reqUrl.searchParams.get('personality_key') ??
+        ''
+    ).trim();
+
+    let conciergeOn = (Deno.env.get('CONCIERGE_MODE') ?? 'on') !== 'off';
+    if (requestedPersonalityKey) {
+        try {
+            const selected = await resolvePersonality(supabase, authedUser.user_id, requestedPersonalityKey);
+            if (selected) {
+                authedUser.personality = selected;
+                authedUser.personality_id = selected.personality_id;
+                conciergeOn = false;
+                console.log(
+                    `XIAOZHI WS personality selected: key=${selected.key} voice=${selected.oai_voice} provider=${selected.provider}`,
+                );
+            } else {
+                console.warn(`XIAOZHI WS unknown personality_key="${requestedPersonalityKey}" — using default`);
+            }
+        } catch (err: any) {
+            console.warn(`XIAOZHI WS resolvePersonality("${requestedPersonalityKey}") failed:`, err?.message ?? err);
+        }
+    } else if (!conciergeOn && !authedUser.personality && authedUser.personality_id) {
+        const { data: assigned } = await supabase
+            .from('personalities')
+            .select('*')
+            .eq('personality_id', authedUser.personality_id)
+            .maybeSingle();
+        if (assigned) {
+            authedUser.personality = assigned as IPersonality;
+        }
+    }
 
     // Each provider expects the uplink (mic) PCM at a specific rate. We resample
     // the device's 16kHz audio accordingly in the adapter. Must match the
     // provider handleConnection picks (concierge mode forces Gemini).
-    const conciergeOn = (Deno.env.get('CONCIERGE_MODE') ?? 'on') !== 'off';
     const provider = resolveProvider(authedUser, conciergeOn);
     const uplinkSampleRate = XIAOZHI_PROVIDER_UPLINK_RATE[provider];
     if (uplinkSampleRate === undefined) {
@@ -708,7 +765,7 @@ async function handleXiaozhiWebSocket(req: Request) {
     const visionUrl = getXiaozhiVisionUrl(req);
     const requestedFormatParam = (
         req.headers.get('audio-format') ??
-        new URL(req.url).searchParams.get('audio_format') ??
+        reqUrl.searchParams.get('audio_format') ??
         ''
     ).trim().toLowerCase();
     const initialAudioFormat: XiaozhiAudioFormat = requestedFormatParam === 'pcm' ? 'pcm' : 'opus';
@@ -907,6 +964,69 @@ async function handleXiaozhiOta(req: Request) {
     });
 }
 
+/**
+ * Launcher catalog endpoint for Android companion devices (`GET /xiaozhi/personalities`).
+ * Returns all public launcher-visible personalities (plus the device owner's private
+ * personalities when a registered `Device-Id` MAC header is supplied) together with
+ * Supabase Storage URLs for their app icon and PNGTuber+ avatar ZIP bundle.
+ */
+async function handleXiaozhiPersonalities(req: Request) {
+    const reqUrl = new URL(req.url);
+    const deviceMac = (
+        req.headers.get('device-id') ??
+        req.headers.get('x-device-mac') ??
+        reqUrl.searchParams.get('device_id') ??
+        ''
+    ).trim();
+
+    const skipDeviceRegistration =
+        Deno.env.get('SKIP_DEVICE_REGISTRATION') === 'True' ||
+        Deno.env.get('NEXT_PUBLIC_SKIP_DEVICE_REGISTRATION') === 'True';
+
+    let userId: string | null = null;
+    if (skipDeviceRegistration) {
+        try {
+            const devUser = await getDevUser();
+            userId = devUser?.user_id ?? null;
+        } catch {
+            userId = null;
+        }
+    } else if (deviceMac) {
+        try {
+            const user = await getUserByMacAddress(deviceMac);
+            userId = user?.user_id ?? null;
+        } catch (err: any) {
+            console.warn('XIAOZHI personalities MAC lookup failed:', err?.message ?? err);
+        }
+    }
+
+    const supabase = createClient(supabaseUrl, supabaseKey);
+    const items = await listLauncherPersonalities(supabase, userId);
+
+    const origin = (() => {
+        const host = req.headers.get('host') ?? reqUrl.host;
+        const proto = req.headers.get('x-forwarded-proto') ?? reqUrl.protocol.replace(':', '');
+        return `${proto}://${host}`;
+    })();
+
+    const personalities = items.map((p) => ({
+        personality_id: p.personality_id,
+        key: p.key,
+        title: p.title,
+        subtitle: p.subtitle,
+        short_description: p.short_description,
+        is_story: p.is_story,
+        oai_voice: p.oai_voice,
+        provider: p.provider,
+        app_icon_url: p.app_icon_url ?? null,
+        avatar_bundle_url: p.avatar_bundle_url ?? null,
+        avatar_version: p.avatar_version,
+        portrait_url: p.image_url ?? `${origin}/personality/${encodeURIComponent(p.key)}.jpeg`,
+    }));
+
+    return jsonResponse(200, { personalities });
+}
+
 /** HTTP(S) URL of our vision-explain endpoint (handed to the device via MCP). */
 function getXiaozhiVisionUrl(req: Request): string {
     const override = Deno.env.get('XIAOZHI_VISION_URL');
@@ -1011,6 +1131,19 @@ async function handleRequest(req: Request) {
             return jsonResponse(500, {
                 success: false,
                 result: error instanceof Error ? error.message : 'internal error',
+            });
+        }
+    }
+
+    if (url.pathname === '/xiaozhi/personalities' || url.pathname === '/xiaozhi/personalities/') {
+        if (req.method !== 'GET') {
+            return jsonResponse(405, { error: 'Method not allowed' });
+        }
+        try {
+            return await handleXiaozhiPersonalities(req);
+        } catch (error) {
+            return jsonResponse(500, {
+                error: error instanceof Error ? error.message : 'Internal server error',
             });
         }
     }

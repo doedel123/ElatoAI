@@ -17,6 +17,16 @@ export interface PersonalitySummary {
     is_story: boolean;
 }
 
+export interface LauncherPersonalityItem extends PersonalitySummary {
+    oai_voice: string;
+    provider: ModelProvider;
+    image_url?: string | null;
+    app_icon_url?: string | null;
+    avatar_bundle_url?: string | null;
+    avatar_version: number;
+    launcher_visible: boolean;
+}
+
 /** Public personalities plus the user's own creations. */
 export async function listPersonalities(
     supabase: SupabaseClient,
@@ -29,6 +39,46 @@ export async function listPersonalities(
         .order('title');
     if (error) throw new Error(`listPersonalities failed: ${error.message}`);
     return (data ?? []).map(({ creator_id: _creator, ...p }) => p as PersonalitySummary);
+}
+
+/**
+ * Personalities shown as launchable apps on the Android Launcher home screen.
+ * Includes public personalities (and the device user's private creations when `userId` is known)
+ * filtered to `launcher_visible !== false`.
+ */
+export async function listLauncherPersonalities(
+    supabase: SupabaseClient,
+    userId: string | null = null,
+): Promise<LauncherPersonalityItem[]> {
+    const filter = userId
+        ? `status.eq.public,creator_id.is.null,creator_id.eq.${userId}`
+        : 'status.eq.public,creator_id.is.null';
+    const { data, error } = await supabase
+        .from('personalities')
+        .select(
+            'personality_id, key, title, subtitle, short_description, is_story, oai_voice, provider, image_url, app_icon_url, avatar_bundle_url, avatar_version, launcher_visible, creator_id, status',
+        )
+        .or(filter)
+        .order('title');
+    if (error) throw new Error(`listLauncherPersonalities failed: ${error.message}`);
+
+    return (data ?? [])
+        .filter((row: any) => row.launcher_visible !== false)
+        .map((row: any) => ({
+            personality_id: row.personality_id,
+            key: row.key,
+            title: row.title,
+            subtitle: row.subtitle ?? '',
+            short_description: row.short_description ?? '',
+            is_story: Boolean(row.is_story),
+            oai_voice: row.oai_voice ?? '',
+            provider: (row.provider ?? 'gemini') as ModelProvider,
+            image_url: row.image_url ?? null,
+            app_icon_url: row.app_icon_url ?? null,
+            avatar_bundle_url: row.avatar_bundle_url ?? null,
+            avatar_version: typeof row.avatar_version === 'number' ? row.avatar_version : 1,
+            launcher_visible: row.launcher_visible !== false,
+        }));
 }
 
 /**
