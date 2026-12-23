@@ -15,19 +15,31 @@ import { geminiApiKey, openaiApiKey, xaiApiKey } from "./utils.ts";
 // apply there). Either way the result is downscaled to the device screen,
 // which keeps the WS payload tiny and lets the firmware just decode + blit.
 const IMAGE_MODEL = Deno.env.get("IMAGE_MODEL") ?? "grok-imagine-image";
-const IMAGE_SIZE = Deno.env.get("IMAGE_SIZE") ?? "1536x1024";
+const IMAGE_SIZE = Deno.env.get("IMAGE_SIZE") ?? "1024x1536";
+const IMAGE_ASPECT_RATIO = Deno.env.get("IMAGE_ASPECT_RATIO") ?? "9:16";
 const IMAGE_QUALITY = Deno.env.get("IMAGE_QUALITY") ?? "low";
 const IMAGE_COMPRESSION = Number(Deno.env.get("IMAGE_COMPRESSION") ?? "60");
-// Downscale target = device screen. Set IMAGE_TARGET_SIZE="none" to send full-res.
-const IMAGE_TARGET_SIZE = Deno.env.get("IMAGE_TARGET_SIZE") ?? "480x320";
-const IMAGE_JPEG_QUALITY = Number(Deno.env.get("IMAGE_JPEG_QUALITY") ?? "80");
+// Downscale target = fixed portrait device screen (480x800). Set IMAGE_TARGET_SIZE="none" to send full-res.
+const IMAGE_TARGET_SIZE = Deno.env.get("IMAGE_TARGET_SIZE") ?? "480x800";
+const IMAGE_JPEG_QUALITY = Number(Deno.env.get("IMAGE_JPEG_QUALITY") ?? "82");
 
 const STYLE =
-    "Warm, colorful, child-friendly storybook illustration. Simple, clear " +
-    "composition that reads well on a tiny screen. No text, letters, words or " +
-    "captions anywhere in the image. If the description references a " +
-    "well-known or trademarked character, depict an original generic " +
-    "character with a similar look and colors instead, without the brand.";
+    "Warm, colorful, child-friendly storybook illustration in vertical portrait " +
+    "orientation (9:16 / 3:5), composed cleanly for a tall portrait screen with " +
+    "the main subject framed upright and centered. Simple, clear composition. " +
+    "No text, letters, words or captions anywhere in the image. If the " +
+    "description references a well-known or trademarked character, depict an " +
+    "original generic character with a similar look and colors instead, " +
+    "without the brand.";
+
+export const IMAGE_GEN_CONFIG = {
+    model: IMAGE_MODEL,
+    size: IMAGE_SIZE,
+    aspectRatio: IMAGE_ASPECT_RATIO,
+    targetSize: IMAGE_TARGET_SIZE,
+    jpegQuality: IMAGE_JPEG_QUALITY,
+    style: STYLE,
+} as const;
 
 // The chat models keep slipping franchise names into image descriptions
 // despite instructions (observed mid-session), and xAI then rejects the
@@ -104,11 +116,11 @@ export async function generateSceneImage(description: string): Promise<Generated
     const prompt = `${scrubbed}\n\n${STYLE}`;
 
     if (IMAGE_MODEL.startsWith("grok")) {
-        // 3:2 matches the device screen (480x320); at "low"/1k that comes
-        // back as a 1248x832 JPG.
+        // 9:16 is the closest supported xAI portrait aspect ratio to the 480x800
+        // (3:5) hardware screen, minimizing cover-crop loss (~3% top/bottom).
         try {
             const bytes = await xaiImageRequest("generations", { prompt });
-            return await toDeviceJpeg(bytes, 1248, 832);
+            return await toDeviceJpeg(bytes, 768, 1344);
         } catch (e) {
             // Output moderation is probabilistic; one retry pushed further
             // away from recognizable IP usually passes.
@@ -117,14 +129,14 @@ export async function generateSceneImage(description: string): Promise<Generated
             const bytes = await xaiImageRequest("generations", {
                 prompt: prompt + MODERATION_RETRY_SUFFIX,
             });
-            return await toDeviceJpeg(bytes, 1248, 832);
+            return await toDeviceJpeg(bytes, 768, 1344);
         }
     }
 
     if (!openaiApiKey) throw new Error("OPENAI_API_KEY not configured for image generation");
     const [genW, genH] = IMAGE_SIZE.split("x").map(Number);
-    const fallbackW = genW || 1536;
-    const fallbackH = genH || 1024;
+    const fallbackW = genW || 1024;
+    const fallbackH = genH || 1536;
     const resp = await fetch("https://api.openai.com/v1/images/generations", {
         method: "POST",
         headers: {
@@ -174,7 +186,7 @@ async function xaiImageRequest(
         body: JSON.stringify({
             model: IMAGE_MODEL,
             quality: IMAGE_QUALITY,
-            aspect_ratio: "3:2",
+            aspect_ratio: IMAGE_ASPECT_RATIO,
             n: 1,
             response_format: "b64_json",
             ...body,
@@ -195,7 +207,7 @@ async function xaiImageRequest(
  * Transcode any PNG/JPEG bytes to a small device-ready JPEG (downscaled to
  * IMAGE_TARGET_SIZE unless set to "none"), base64-encoded.
  */
-async function toDeviceJpeg(
+export async function toDeviceJpeg(
     bytes: Uint8Array,
     fallbackW: number,
     fallbackH: number,
@@ -245,16 +257,17 @@ export async function stylizeImage(
     photoJpeg: Uint8Array,
     instruction: string,
 ): Promise<GeneratedImage> {
-    const prompt = `Redraw this photo: ${scrubBrandNames(instruction.trim())}. Keep the main ` +
-        `subject and composition clearly recognizable. No text, letters or ` +
-        `captions anywhere in the image.`;
+    const prompt = `Redraw this photo in vertical portrait orientation (9:16 / 3:5): ` +
+        `${scrubBrandNames(instruction.trim())}. Keep the main subject upright, ` +
+        `centered and clearly recognizable for a tall portrait screen. No text, ` +
+        `letters or captions anywhere in the image.`;
 
     if (STYLIZE_MODEL.startsWith("grok")) {
         const dataUrl = `data:image/jpeg;base64,${Buffer.from(photoJpeg).toString("base64")}`;
         const image = { url: dataUrl };
         try {
             const bytes = await xaiImageRequest("edits", { model: STYLIZE_MODEL, prompt, image });
-            return await toDeviceJpeg(bytes, 1248, 832);
+            return await toDeviceJpeg(bytes, 768, 1344);
         } catch (e) {
             if (!isModerationError(e)) throw e;
             console.warn("stylize moderated, retrying with generic-only prompt");
@@ -263,7 +276,7 @@ export async function stylizeImage(
                 prompt: prompt + MODERATION_RETRY_SUFFIX,
                 image,
             });
-            return await toDeviceJpeg(bytes, 1248, 832);
+            return await toDeviceJpeg(bytes, 768, 1344);
         }
     }
 
@@ -284,13 +297,14 @@ export async function stylizeImage(
                             },
                         },
                         {
-                            // Gemini has no aspect_ratio param, so ask for
-                            // landscape in the prompt instead.
-                            text: `${prompt} Landscape orientation.`,
+                            text: `${prompt} Vertical portrait orientation.`,
                         },
                     ],
                 }],
-                generationConfig: { responseModalities: ["TEXT", "IMAGE"] },
+                generationConfig: {
+                    responseModalities: ["TEXT", "IMAGE"],
+                    imageConfig: { aspectRatio: IMAGE_ASPECT_RATIO },
+                },
             }),
         },
     );
@@ -311,7 +325,7 @@ export async function stylizeImage(
     if (!b64) throw new Error("stylize model returned no image");
 
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-    return await toDeviceJpeg(bytes, 480, 320);
+    return await toDeviceJpeg(bytes, 480, 800);
 }
 
 // ---------------------------------------------------------------------------
@@ -363,7 +377,7 @@ export function generateGreetingImage(
             const prompt =
                 `Exactly this character — same face, hair and outfit — ${scene}. ${STYLE}`;
             const bytes = await xaiImageRequest("edits", { prompt, image: { url: dataUrl } });
-            return await toDeviceJpeg(bytes, 1248, 832);
+            return await toDeviceJpeg(bytes, 768, 1344);
         }
 
         const who = personality
