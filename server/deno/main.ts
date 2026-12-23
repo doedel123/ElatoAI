@@ -25,6 +25,7 @@ import { createFaceSession } from './face_backend.ts';
 import { FACE_INSTRUCTIONS, recognitionFirstMessage } from './faces.ts';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { isDev } from './utils.ts';
+import { listAudiobooks } from './audiobooks.ts';
 import {
     createConciergePrompt,
     listLauncherPersonalities,
@@ -1027,6 +1028,46 @@ async function handleXiaozhiPersonalities(req: Request) {
     return jsonResponse(200, { personalities });
 }
 
+/**
+ * Illustrated audiobook catalog endpoint (`GET /xiaozhi/audiobooks`).
+ * Returns published audiobooks (plus privately generated books for the device's
+ * registered owner when a `Device-Id` MAC header is supplied) with ordered pages.
+ */
+async function handleXiaozhiAudiobooks(req: Request) {
+    const reqUrl = new URL(req.url);
+    const deviceMac = (
+        req.headers.get('device-id') ??
+        req.headers.get('x-device-mac') ??
+        reqUrl.searchParams.get('device_id') ??
+        ''
+    ).trim();
+
+    const skipDeviceRegistration =
+        Deno.env.get('SKIP_DEVICE_REGISTRATION') === 'True' ||
+        Deno.env.get('NEXT_PUBLIC_SKIP_DEVICE_REGISTRATION') === 'True';
+
+    let userId: string | null = null;
+    if (skipDeviceRegistration) {
+        try {
+            const devUser = await getDevUser();
+            userId = devUser?.user_id ?? null;
+        } catch {
+            userId = null;
+        }
+    } else if (deviceMac) {
+        try {
+            const user = await getUserByMacAddress(deviceMac);
+            userId = user?.user_id ?? null;
+        } catch (err: any) {
+            console.warn('XIAOZHI audiobooks MAC lookup failed:', err?.message ?? err);
+        }
+    }
+
+    const supabase = createClient(supabaseUrl, supabaseKey);
+    const audiobooks = await listAudiobooks(supabase, userId);
+    return jsonResponse(200, { audiobooks });
+}
+
 /** HTTP(S) URL of our vision-explain endpoint (handed to the device via MCP). */
 function getXiaozhiVisionUrl(req: Request): string {
     const override = Deno.env.get('XIAOZHI_VISION_URL');
@@ -1141,6 +1182,19 @@ async function handleRequest(req: Request) {
         }
         try {
             return await handleXiaozhiPersonalities(req);
+        } catch (error) {
+            return jsonResponse(500, {
+                error: error instanceof Error ? error.message : 'Internal server error',
+            });
+        }
+    }
+
+    if (url.pathname === '/xiaozhi/audiobooks' || url.pathname === '/xiaozhi/audiobooks/') {
+        if (req.method !== 'GET') {
+            return jsonResponse(405, { error: 'Method not allowed' });
+        }
+        try {
+            return await handleXiaozhiAudiobooks(req);
         } catch (error) {
             return jsonResponse(500, {
                 error: error instanceof Error ? error.message : 'Internal server error',
