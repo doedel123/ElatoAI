@@ -19,6 +19,11 @@ const DRAIN_DELAY_MS = Number(Deno.env.get("XIAOZHI_DRAIN_DELAY_MS") ?? "480"); 
 // Defaults to 0ms for Android clients (ESP32 LVGL freeze workaround no longer needed).
 const IMAGE_DELAY_MS = Number(Deno.env.get("XIAOZHI_IMAGE_DELAY_MS") ?? "0");
 const DEFER_IMAGES_WHILE_SPEAKING = Deno.env.get("XIAOZHI_DEFER_IMAGES") === "true" || IMAGE_DELAY_MS > 0;
+// Server-side safety net: close silently idle WebSocket sessions (default 3 min;
+// 0 disables). Clients enforce the shorter UX timeout (e.g. 60s).
+const DEFAULT_SESSION_IDLE_TIMEOUT_MS = Number(
+    Deno.env.get("SESSION_IDLE_TIMEOUT_MS") ?? "180000",
+);
 
 export type XiaozhiAudioFormat = "pcm" | "opus";
 
@@ -207,6 +212,9 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
     private imageTimer: ReturnType<typeof setTimeout> | null = null;
     // Images are held until this wall-clock time (set at tts:stop / abort).
     private imageQuietUntil = 0;
+    private readonly idleTimeoutMs: number;
+    private idleTimer: ReturnType<typeof setTimeout> | null = null;
+    private closed = false;
     private readonly visionUrl?: string;
     private readonly visionToken?: string;
     // MCP (camera) state.
@@ -224,12 +232,15 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
             visionUrl?: string;
             visionToken?: string;
             audioFormat?: XiaozhiAudioFormat;
+            idleTimeoutMs?: number;
         } = {},
     ) {
         this.uplinkSampleRate = opts.uplinkSampleRate ?? DEFAULT_UPLINK_SAMPLE_RATE;
         this.visionUrl = opts.visionUrl;
         this.visionToken = opts.visionToken;
         this._audioFormat = opts.audioFormat ?? "opus";
+        const rawIdleMs = opts.idleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS;
+        this.idleTimeoutMs = Number.isFinite(rawIdleMs) && rawIdleMs > 0 ? rawIdleMs : 0;
         this.socket.binaryType = "arraybuffer";
 
         this.pacer = new FramePacer(
@@ -237,10 +248,14 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
             PREBUFFER_FRAMES,
             DRAIN_DELAY_MS,
             (frame) => this.rawSend(frame),
-            () => this.sendTts("start"),
+            () => {
+                this.clearIdleTimer();
+                this.sendTts("start");
+            },
             () => {
                 this.sendTts("stop");
                 this.enterImageQuietWindow();
+                this.touchIdleTimer();
             },
         );
 
@@ -262,6 +277,8 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
         };
 
         this.socket.onclose = (event) => {
+            this.closed = true;
+            this.clearIdleTimer();
             this.pacer.dispose();
             this.clearImageTimer();
             this.rejectPendingMcp("connection closed");
@@ -269,6 +286,8 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
                 handler(event.code, event.reason);
             }
         };
+
+        this.touchIdleTimer();
     }
 
     /** Active audio wire format negotiated via header or `hello.audio_params.format`. */
@@ -332,8 +351,10 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
         switch (message.type) {
             case "hello":
                 this.answerHello(message);
+                this.touchIdleTimer();
                 break;
             case "mcp":
+                this.touchIdleTimer();
                 this.handleMcp(message.payload as Record<string, unknown> | undefined);
                 break;
             case "abort": {
@@ -342,6 +363,7 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
                 console.log("XIAOZHI abort:", message.reason ?? "");
                 const playedMs = this.pacer.abort();
                 this.enterImageQuietWindow();
+                this.touchIdleTimer();
                 this.dispatch(
                     Buffer.from(JSON.stringify({
                         type: "instruction",
@@ -367,6 +389,7 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
                 } else if (message.state === "stop" || message.state === "detect") {
                     this.listening = false;
                 }
+                this.touchIdleTimer();
                 console.log("XIAOZHI listen:", message.state, message.mode ?? "");
                 break;
             default:
@@ -560,6 +583,7 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
                 }));
                 break;
             case "RESPONSE.CREATED":
+                this.clearIdleTimer();
                 this.pacer.startUtterance();
                 break;
             case "RESPONSE.COMPLETE":
@@ -567,6 +591,7 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
                 break;
             case "STT":
                 // User transcript -> device subtitle line.
+                this.touchIdleTimer();
                 this.rawSend(JSON.stringify({
                     type: "stt",
                     text: message.text ?? "",
@@ -575,6 +600,7 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
                 break;
             case "TTS_SENTENCE":
                 // Assistant sentence -> shown before its audio plays.
+                this.touchIdleTimer();
                 this.rawSend(JSON.stringify({
                     type: "tts",
                     state: "sentence_start",
@@ -606,6 +632,7 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
      * playback or the device's speaking -> listening transition.
      */
     sendImage(jpegBase64: string, width: number, height: number, durationMs = 5000) {
+        this.touchIdleTimer();
         const message = JSON.stringify({
             type: "custom",
             session_id: this.sessionId,
@@ -668,6 +695,35 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
         this.pendingImage = null;
     }
 
+    private clearIdleTimer() {
+        if (this.idleTimer !== null) {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = null;
+        }
+    }
+
+    private touchIdleTimer() {
+        this.clearIdleTimer();
+        if (this.idleTimeoutMs <= 0 || this.closed) return;
+        if (
+            this.socket.readyState === WebSocket.CLOSING ||
+            this.socket.readyState === WebSocket.CLOSED
+        ) {
+            return;
+        }
+        // Pause while speaking; tts:stop / abort will re-arm the countdown.
+        if (this.pacer.isSpeaking) return;
+        this.idleTimer = setTimeout(() => {
+            this.idleTimer = null;
+            if (this.closed || this.pacer.isSpeaking) return;
+            if (this.socket.readyState === WebSocket.CLOSED) return;
+            console.log(
+                `XIAOZHI idle timeout (${this.idleTimeoutMs}ms) — closing session`,
+            );
+            this.close(1000, "idle_timeout");
+        }, this.idleTimeoutMs);
+    }
+
     private sendTts(state: "start" | "stop") {
         this.rawSend(JSON.stringify({
             type: "tts",
@@ -688,6 +744,8 @@ export class XiaozhiWebSocketAdapter implements ClientWebSocket {
     // ---- ClientWebSocket interface ----------------------------------------
 
     close(code?: number, reason?: string) {
+        this.closed = true;
+        this.clearIdleTimer();
         this.pacer.dispose();
         this.clearImageTimer();
         try {

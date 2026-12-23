@@ -118,3 +118,48 @@ Deno.test("createPcmPacketizer slices 24 kHz 60 ms frames (2880 bytes) and Opus 
     const encoded = enc.encode(frames[0]);
     assertEquals(encoded.length > 0, true);
 });
+
+Deno.test("XiaozhiWebSocketAdapter closes silently idle session with idle_timeout", async () => {
+    const fake = new FakeSocket();
+    const closedEvents: Array<{ code: number; reason: string }> = [];
+    const adapter = new XiaozhiWebSocketAdapter(fake as unknown as WebSocket, {
+        uplinkSampleRate: 16000,
+        audioFormat: "pcm",
+        idleTimeoutMs: 50,
+    });
+    adapter.on("close", (code: number, reason: string) => {
+        closedEvents.push({ code, reason });
+    });
+
+    await new Promise((r) => setTimeout(r, 90));
+
+    assertEquals(fake.readyState, WebSocket.CLOSED);
+    assertEquals(closedEvents.length, 1);
+    assertEquals(closedEvents[0], { code: 1000, reason: "idle_timeout" });
+});
+
+Deno.test("XiaozhiWebSocketAdapter resets idle timer on STT and pauses while speaking", async () => {
+    const fake = new FakeSocket();
+    const adapter = new XiaozhiWebSocketAdapter(fake as unknown as WebSocket, {
+        uplinkSampleRate: 16000,
+        audioFormat: "pcm",
+        idleTimeoutMs: 80,
+    });
+
+    // Reset via STT before timeout expires
+    await new Promise((r) => setTimeout(r, 45));
+    assertEquals(fake.readyState, WebSocket.OPEN);
+    adapter.send(JSON.stringify({ type: "server", msg: "STT", text: "Hallo Santa" }));
+
+    // Still open past original 80ms deadline
+    await new Promise((r) => setTimeout(r, 50));
+    assertEquals(fake.readyState, WebSocket.OPEN);
+
+    // Entering speaking pauses the idle timer indefinitely until utterance ends
+    adapter.send(JSON.stringify({ type: "server", msg: "RESPONSE.CREATED" }));
+    adapter.send(new Uint8Array(2880));
+    await new Promise((r) => setTimeout(r, 110));
+    assertEquals(fake.readyState, WebSocket.OPEN);
+
+    adapter.close();
+});
